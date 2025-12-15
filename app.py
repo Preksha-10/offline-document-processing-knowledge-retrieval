@@ -1,112 +1,122 @@
 import streamlit as st
 import os
-import backend  # Importing your new backend module
+import uuid
+import json
+import backend
 
 # --- PAGE CONFIG ---
-st.set_page_config(page_title="Offline RAG", layout="wide")
-st.title("🤖 Offline Multi-Modal RAG System")
+st.set_page_config(page_title="RAG Workspace", layout="wide")
 
-# --- INITIALIZATION (Cached) ---
+# --- INITIALIZATION ---
 @st.cache_resource
-def load_rag_system():
-    with st.spinner("Loading AI Models (Embedding + LLM)..."):
+def load_models():
+    with st.spinner("Loading AI Models..."):
         backend.initialize_models()
         return True
+load_models()
 
-# Load models immediately on startup
-load_rag_system()
+# Initialize Session State
+if "sessions" not in st.session_state:
+    st.session_state.sessions = {} # {id: "Name"}
+if "active_session" not in st.session_state:
+    # Create default session if none exists
+    default_id = str(uuid.uuid4())
+    st.session_state.sessions[default_id] = "New Chat"
+    st.session_state.active_session = default_id
 
-# Ensure data directory exists
-if not os.path.exists("data"):
-    os.makedirs("data")
+# Function to load chat history
+def load_history(session_id):
+    _, _, _, _, history_path = backend.get_session_paths(session_id)
+    if os.path.exists(history_path):
+        with open(history_path, "r") as f:
+            return json.load(f)
+    return []
 
-# --- SESSION STATE ---
-if "messages" not in st.session_state:
-    st.session_state.messages = []
+def save_history(session_id, messages):
+    _, _, _, _, history_path = backend.get_session_paths(session_id)
+    with open(history_path, "w") as f:
+        json.dump(messages, f)
 
-# --- SIDEBAR: INGESTION ---
+# --- SIDEBAR: SESSIONS ---
 with st.sidebar:
-    st.header("📂 Add Data")
-    uploaded_files = st.file_uploader(
-        "Upload PDF, Docx, Image, Audio", 
-        accept_multiple_files=True
-    )
+    st.header("🗂️ Workspaces")
     
-    if st.button("Process Files", type="primary"):
+    if st.button("➕ New Chat", type="primary"):
+        new_id = str(uuid.uuid4())
+        st.session_state.sessions[new_id] = "New Chat"
+        st.session_state.active_session = new_id
+        st.rerun()
+
+    st.write("---")
+    
+    # List all sessions
+    for sess_id, name in list(st.session_state.sessions.items()):
+        col1, col2 = st.columns([0.8, 0.2])
+        if col1.button(f"📄 {name}", key=sess_id):
+            st.session_state.active_session = sess_id
+            st.rerun()
+
+# --- MAIN AREA ---
+active_id = st.session_state.active_session
+st.title(f"Chat: {st.session_state.sessions[active_id]}")
+
+# Load messages for this specific session
+messages = load_history(active_id)
+
+# 1. FILE UPLOAD (Specific to this session)
+with st.expander("📂 Add Documents to this Chat", expanded=True):
+    uploaded_files = st.file_uploader("Upload files", accept_multiple_files=True, key=f"uploader_{active_id}")
+    if st.button("Process Files"):
         if uploaded_files:
-            progress_bar = st.progress(0)
-            status_text = st.empty()
-            
+            progress = st.progress(0)
             for i, file in enumerate(uploaded_files):
-                status_text.text(f"Processing {file.name}...")
-                
-                # Save file locally so backend can read it
-                file_path = os.path.join("data", file.name)
-                with open(file_path, "wb") as f:
-                    f.write(file.getbuffer())
-                
-                # Call backend ingestion
-                doc = backend.ingest_file(file_path)
+                # Ingest into specific session
+                doc = backend.ingest_file(file, file.name, active_id)
                 if doc:
                     chunks = backend.chunk_text(doc)
-                    backend.add_chunks_to_index(chunks)
-                
-                progress_bar.progress((i + 1) / len(uploaded_files))
+                    backend.add_chunks_to_session_index(chunks, active_id)
+                progress.progress((i + 1) / len(uploaded_files))
             
-            status_text.text("✅ All files ingested successfully!")
-            st.success("Knowledge base updated.")
-        else:
-            st.warning("Please upload files first.")
+            # Rename chat based on first file
+            if st.session_state.sessions[active_id] == "New Chat":
+                st.session_state.sessions[active_id] = uploaded_files[0].name
+            st.success("Files processed!")
+            st.rerun()
 
-    st.divider()
-    
-    # Debug: Show index stats
-    if backend.rag_system.index:
-        st.write(f"**Indexed Chunks:** {backend.rag_system.index.ntotal}")
-
-# --- MAIN CHAT ---
-# Display history
-for msg in st.session_state.messages:
+# 2. CHAT INTERFACE
+for msg in messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
         if "sources" in msg:
             with st.expander("View Sources"):
                 for src in msg["sources"]:
-                    st.caption(f"📄 {src['metadata']['source_path']}")
-                    st.text(src['text'][:200] + "...")
+                    st.caption(src['metadata']['source_path'])
+                    st.text(src['text'][:150] + "...")
 
-# Handle Input
-if prompt := st.chat_input("Ask a question about your files..."):
-    # 1. User Message
+# 3. USER INPUT
+if prompt := st.chat_input("Ask a question..."):
+    # Show User Message
     st.chat_message("user").markdown(prompt)
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    messages.append({"role": "user", "content": prompt})
     
-    # 2. Assistant Logic
+    # AI Response
     with st.chat_message("assistant"):
-        with st.spinner("Searching documents & generating answer..."):
+        with st.spinner("Thinking..."):
+            # Retrieve from THIS session only
+            retrieved = backend.retrieve(prompt, active_id)
             
-            # A) Retrieve
-            retrieved_chunks = backend.retrieve(prompt)
-            
-            # B) Generate
-            if retrieved_chunks:
-                context_text = "\n\n".join([c["text"] for c in retrieved_chunks])
-                answer = backend.generate_answer(prompt, context_text)
+            if retrieved:
+                context = "\n".join([c["text"] for c in retrieved])
+                answer = backend.generate_answer(prompt, context)
             else:
-                answer = "I couldn't find any relevant information in the uploaded documents."
-                retrieved_chunks = []
+                answer = "I don't have information on this in the current files."
+                retrieved = []
             
             st.markdown(answer)
-            
-            if retrieved_chunks:
-                with st.expander("View Sources"):
-                    for src in retrieved_chunks:
-                        st.caption(f"📄 {src['metadata']['source_path']}")
-                        st.text(src['text'][:200] + "...")
-    
-    # 3. Save History
-    st.session_state.messages.append({
-        "role": "assistant", 
-        "content": answer,
-        "sources": retrieved_chunks
-    })
+            if retrieved:
+                with st.expander("Sources"):
+                    for src in retrieved:
+                        st.caption(src['metadata']['source_path'])
+
+    messages.append({"role": "assistant", "content": answer, "sources": retrieved})
+    save_history(active_id, messages)

@@ -14,7 +14,6 @@ from PIL import Image
 import pytesseract
 
 
-# Add here:
 pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
 
@@ -25,6 +24,7 @@ import whisper
 from sentence_transformers import SentenceTransformer
 import faiss
 import numpy as np
+import torch
 
 # Offline LLM (example with HF transformers)
 from transformers import AutoTokenizer, AutoModelForCausalLM
@@ -32,7 +32,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 
 # CONFIG 
 EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
-RAG_LLM_MODEL_NAME = "gpt2"      # replace with your preferred local model
+RAG_LLM_MODEL_NAME = "Qwen/Qwen2.5-0.5B-Instruct"      # replace with your preferred local model
 
 DATA_DIR = "data"                # folder containing your documents
 INDEX_PATH = "vector_index.faiss"
@@ -44,8 +44,19 @@ embed_model = SentenceTransformer(EMBED_MODEL_NAME)
 VECTOR_DIM = embed_model.get_sentence_embedding_dimension()
 
 print("Loading LLM (this may take a while the first time)...")
-tokenizer = AutoTokenizer.from_pretrained(RAG_LLM_MODEL_NAME)
-llm_model = AutoModelForCausalLM.from_pretrained(RAG_LLM_MODEL_NAME)
+tokenizer = AutoTokenizer.from_pretrained(
+    RAG_LLM_MODEL_NAME,
+    trust_remote_code=True
+)
+
+llm_model = AutoModelForCausalLM.from_pretrained(
+    RAG_LLM_MODEL_NAME,
+    device_map="cpu",
+    torch_dtype="auto",
+    trust_remote_code=True
+)
+
+llm_model.eval()  # evaluation mode
 
 # ensure pad token
 if tokenizer.pad_token is None:
@@ -125,8 +136,8 @@ def clean_text(text: str) -> str:
 
 def chunk_text(
     doc: Dict[str, Any],
-    chunk_size: int = 800,   # approx words; adjust as needed
-    chunk_overlap: int = 200
+    chunk_size: int = 250,   # smaller chunks = more focused retrieval
+    chunk_overlap: int = 50
 ) -> List[Dict[str, Any]]:
     """
     Break doc text into overlapping chunks.
@@ -175,8 +186,8 @@ def build_or_load_index():
             with open(META_PATH, "r", encoding="utf-8") as f:
                 chunk_metadata = json.load(f)
         except Exception as e:
-            print(f"⚠️ Failed to load existing index ({e}). Rebuilding a fresh one...")
-            # remove bad files
+            
+            # corrupted files -> recreate
             try:
                 os.remove(INDEX_PATH)
             except OSError:
@@ -189,18 +200,13 @@ def build_or_load_index():
             index = faiss.IndexFlatL2(VECTOR_DIM)
             chunk_metadata = {}
     else:
-        print("Creating new FAISS index...")
         index = faiss.IndexFlatL2(VECTOR_DIM)
         chunk_metadata = {}
 
 
 
 def embed_chunks_and_add_to_index(chunks: List[Dict[str, Any]]):
-    """
-    Compute embeddings for chunks and add them to FAISS + metadata.
-    """
     global index, chunk_metadata
-
     if not chunks:
         return
 
@@ -208,10 +214,17 @@ def embed_chunks_and_add_to_index(chunks: List[Dict[str, Any]]):
     vectors = embed_model.encode(texts, convert_to_numpy=True)
     vectors = np.array(vectors).astype("float32")
 
-    # current size before adding
-    start_id = len(chunk_metadata)
+    # ✅ Normalize vectors for cosine similarity
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    # avoid division by zero
+    norms[norms == 0] = 1.0
+    vectors /= norms
+
+    # compute start id based on current index size BEFORE adding
+    start_id = int(index.ntotal) if index is not None else 0
 
     index.add(vectors)
+
 
     for i, chunk in enumerate(chunks):
         faiss_id = start_id + i
@@ -228,53 +241,96 @@ def embed_chunks_and_add_to_index(chunks: List[Dict[str, Any]]):
     with open(META_PATH, "w", encoding="utf-8") as f:
         json.dump(chunk_metadata, f, ensure_ascii=False, indent=2)
 
+# improved keyword-based filter (removes stopwords, short words)
+_STOPWORDS = {
+    "a","an","the","and","or","of","in","on","for","to","with","is","are","was","were",
+    "be","by","this","that","these","those","it","as","at","from","which","what","when",
+    "how","why","has","have","had","do","does","did","can","could","should","would",
+    "i","you","we","they","he","she","them","his","her","their"
+}
+
+def filter_relevant_chunks(question: str, chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Keep chunks only if they match AT LEAST TWO meaningful keywords.
+    Prevents random context leakage.
+    """
+    q_words = [w.lower() for w in re.findall(r'\w+', question) if len(w) >= 3]
+    keywords = [w for w in q_words if w not in _STOPWORDS]
+
+    if len(keywords) < 2:
+        return chunks  # don’t over-filter very short questions
+
+    relevant = []
+    for c in chunks:
+        txt = c["text"].lower()
+        match_count = 0
+        for kw in keywords:
+            if re.search(r'\b' + re.escape(kw) + r'\b', txt):
+                match_count += 1
+        if match_count >= 2:
+            relevant.append(c)
+
+    return relevant
+
 
 # 5. RETRIEVAL 
 
-def retrieve_relevant_chunks(question: str, k: int = 5) -> List[Dict[str, Any]]:
+def retrieve_relevant_chunks(question: str, k: int = 10, distance_threshold: float = 1.0):
     """
-    Given a user question, return top-k relevant chunks.
+    Stricter retrieval to avoid unrelated context.
     """
     if index is None or len(chunk_metadata) == 0:
-        raise RuntimeError("Index is empty. Ingest documents first.")
+        return []
 
-    q_vec = embed_model.encode([question], convert_to_numpy=True)
-    q_vec = np.array(q_vec).astype("float32")
+    q_vec = embed_model.encode([question], convert_to_numpy=True).astype("float32")
+    q_vec /= max(np.linalg.norm(q_vec), 1e-6)
 
     D, I = index.search(q_vec, k)
-    indices = I[0]
 
     results = []
-    for idx in indices:
-        key = str(int(idx))
-        meta = chunk_metadata.get(key)
-        if meta:
-            results.append(meta)
+    for dist, idx in zip(D[0], I[0]):
+        if idx < 0:
+            continue
+        if dist <= distance_threshold:
+            meta = chunk_metadata.get(str(int(idx)))
+            if meta:
+                results.append(meta)
 
     return results
 
 
-def build_context(chunks: List[Dict[str, Any]]) -> str:
-    """
-    Merge retrieved chunks into a context string for the LLM.
-    """
-    parts = []
-    for c in chunks:
-        header = f"[Source: {c.get('source_path', '')}, DocID: {c['doc_id']}]"
-        parts.append(header + "\n" + c["text"])
-    return "\n\n".join(parts)
+def is_descriptive_question(question: str) -> bool:
+    keywords = [
+        "explain", "describe", "how", "why", "advantages", "disadvantages",
+        "benefits", "process", "working", "difference", "compare", "role"
+    ]
+    q = question.lower()
+    return any(k in q for k in keywords)
 
 
 # 6. RAG ANSWER GENERATION
+def generate_answer(question: str, context_chunks: List[Dict[str, Any]]) -> str:
+    if not context_chunks:
+        return "I don't know"
 
-RAG_PROMPT_TEMPLATE = """
-You are an offline question answering assistant.
-Use ONLY the information provided in the CONTEXT to answer the QUESTION.
-If the answer is not present in the context, say:
-"I don't know from the documents."
+    # ✅ USE ONLY THE TOP 1 CHUNK (CRITICAL FIX)
+    context_text = context_chunks[0]["text"]
+
+    # ✅ STRICT EXTRACTIVE PROMPT
+    prompt = f"""
+You must answer ONLY by copying information that already exists
+word-for-word or near word-for-word from the context.
+
+Rules:
+- Do NOT explain
+- Do NOT add new information
+- Do NOT summarize
+- Do NOT combine multiple ideas
+- Use ONLY the context
+- If a clear answer is not present, reply exactly: I don't know
 
 CONTEXT:
-{context}
+{context_text}
 
 QUESTION:
 {question}
@@ -282,53 +338,53 @@ QUESTION:
 ANSWER:
 """.strip()
 
-
-def generate_answer(question: str, context: str, max_new_tokens: int = 150) -> str:
-    """
-    Use a local LLM (transformers model) to generate an answer from context,
-    making sure we don't exceed the model's max position embeddings.
-    """
-    prompt = RAG_PROMPT_TEMPLATE.format(context=context, question=question)
-
-    # 1) Tokenize prompt
     inputs = tokenizer(
         prompt,
         return_tensors="pt",
-        truncation=True,              # cut the prompt if it’s too long
-        max_length=llm_model.config.n_positions  # e.g. 1024 for gpt2
+        truncation=True,
+        max_length=4096
     )
 
-    input_len = inputs["input_ids"].shape[1]
-    max_positions = llm_model.config.n_positions  # usually 1024 for gpt2
+    # ✅ SHORT ANSWERS ONLY
+    max_tokens = 50 if is_definition_question(question) else 80
 
-    # 2) Compute how many new tokens we are allowed to generate
-    allowed_new_tokens = max_positions - input_len
-    if allowed_new_tokens <= 0:
-        # prompt itself is too long → hard truncate from the left
-        inputs["input_ids"] = inputs["input_ids"][:, - (max_positions - 50):]
-        if "attention_mask" in inputs:
-            inputs["attention_mask"] = inputs["attention_mask"][:, - (max_positions - 50):]
-        allowed_new_tokens = 50  # small but safe
+    with torch.no_grad():
+        output = llm_model.generate(
+            **inputs,
+            max_new_tokens=max_tokens,
+            do_sample=False,
+            repetition_penalty=1.3,
+            pad_token_id=tokenizer.eos_token_id
+        )
 
-    # don't exceed user-requested max_new_tokens
-    allowed_new_tokens = min(max_new_tokens, allowed_new_tokens)
+    decoded = tokenizer.decode(output[0], skip_special_tokens=True)
 
-    output_ids = llm_model.generate(
-        **inputs,
-        max_new_tokens=allowed_new_tokens,
-        do_sample=True,
-        top_p=0.9,
-        temperature=0.7,
-        pad_token_id=tokenizer.eos_token_id,
-    )
+    # Extract answer only
+    answer = decoded.split("ANSWER:")[-1].strip()
 
-    full_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
-    if full_text.startswith(prompt):
-        answer = full_text[len(prompt):].strip()
-    else:
-        answer = full_text.strip()
+    # ❌ Kill hallucinations / soft language
+    banned_phrases = [
+        "i think",
+        "it seems",
+        "based on",
+        "generally",
+        "in general",
+        "however",
+        "may be",
+        "could be",
+        "not enough information"
+    ]
+
+    if any(p in answer.lower() for p in banned_phrases):
+        return "I don't know"
+
+    # ✅ Final safety trim (2 lines max)
+    answer = " ".join(answer.splitlines()[:2]).strip()
+
+    if len(answer) < 5:
+        return "I don't know"
+
     return answer
-
 
 
 # 7. PIPELINE: BUILD INDEX FROM FOLDER
@@ -362,34 +418,43 @@ def ingest_folder(folder: str):
 # 8. MAIN INTERACTIVE LOOP 
 
 if __name__ == "__main__":
-    # 1. Build/load index
+    # Build/load index
     build_or_load_index()
 
-    # 2. First-time: ingest documents in DATA_DIR
+    # Ingest documents only if index empty
     if len(chunk_metadata) == 0:
-        print(f"No existing index. Ingesting documents from: {DATA_DIR}")
+        print(f"Ingesting documents from: {DATA_DIR}")
         ingest_folder(DATA_DIR)
     else:
-        print("Index already has data. Skipping ingestion step. "
-              "Delete vector_index.faiss & metadata.json to rebuild from scratch.")
+        print("Index already has data. Skipping ingestion.")
 
-    # 3. Interactive Q&A
     print("\n=== Multimodal Offline RAG System ===")
-    print("Ask questions about your local documents.")
-    print("Type 'exit' to quit.\n")
+    print("Ask questions about your local documents. Type 'exit' to quit.\n")
 
     while True:
         question = input("Question: ").strip()
         if question.lower() in {"exit", "quit"}:
             break
 
-        retrieved_chunks = retrieve_relevant_chunks(question, k=3)
-        context = build_context(retrieved_chunks)
-        answer = generate_answer(question, context)
+        # --- Retrieval ---
+        retrieved_chunks = retrieve_relevant_chunks(question, k=10, distance_threshold=0.6)
+        retrieved_chunks = filter_relevant_chunks(question, retrieved_chunks)
 
+        # Relax retrieval if nothing found
+        if not retrieved_chunks:
+            retrieved_chunks = retrieve_relevant_chunks(question, k=20, distance_threshold=1.5)
+            retrieved_chunks = filter_relevant_chunks(question, retrieved_chunks)
+
+        if not retrieved_chunks:
+            # minimal, direct reply — no debug info
+            print("\nAnswer:")
+            print("I don't know from the documents.\n")
+            continue
+
+        answer = generate_answer(question, retrieved_chunks)
         print("\nAnswer:")
-        print(answer)
-        print("\nSources used:")
-        for c in retrieved_chunks:
-            print(f" - {c.get('source_path', '')} (DocID: {c['doc_id']})")
-        print("\n" + "="*60 + "\n")
+        print(answer + "\n")
+
+def is_definition_question(question: str) -> bool:
+    q = question.lower().strip()
+    return q.startswith("what is") or q.startswith("define")
