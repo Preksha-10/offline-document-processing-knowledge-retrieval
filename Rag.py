@@ -313,15 +313,21 @@ def generate_answer(question: str, context_chunks: List[Dict[str, Any]]) -> str:
     if not context_chunks:
         return "I don't know"
 
-    context_text = "\n".join(c["text"] for c in context_chunks[:3])
+    # ✅ USE ONLY THE TOP 1 CHUNK (CRITICAL FIX)
+    context_text = context_chunks[0]["text"]
 
+    # ✅ STRICT EXTRACTIVE PROMPT
     prompt = f"""
-Answer the question ONLY using the context below.
+You must answer ONLY by copying information that already exists
+word-for-word or near word-for-word from the context.
+
 Rules:
-- No explanations about missing data
-- No apologies
-- No extra commentary
-- If answer is not clearly present, reply exactly: I don't know
+- Do NOT explain
+- Do NOT add new information
+- Do NOT summarize
+- Do NOT combine multiple ideas
+- Use ONLY the context
+- If a clear answer is not present, reply exactly: I don't know
 
 CONTEXT:
 {context_text}
@@ -339,38 +345,41 @@ ANSWER:
         max_length=4096
     )
 
+    # ✅ SHORT ANSWERS ONLY
+    max_tokens = 50 if is_definition_question(question) else 80
+
     with torch.no_grad():
         output = llm_model.generate(
             **inputs,
-            max_new_tokens=80,
+            max_new_tokens=max_tokens,
             do_sample=False,
-            repetition_penalty=1.2,
+            repetition_penalty=1.3,
             pad_token_id=tokenizer.eos_token_id
         )
 
     decoded = tokenizer.decode(output[0], skip_special_tokens=True)
 
-    # Extract ONLY the answer section
+    # Extract answer only
     answer = decoded.split("ANSWER:")[-1].strip()
 
-    # ❌ Kill self-doubt / apologies / extra reasoning
+    # ❌ Kill hallucinations / soft language
     banned_phrases = [
-        "i'm sorry",
-        "there isn't enough",
-        "not enough information",
-        "cannot determine",
+        "i think",
+        "it seems",
+        "based on",
+        "generally",
+        "in general",
         "however",
-        "based on the context",
-        "it seems"
+        "may be",
+        "could be",
+        "not enough information"
     ]
 
-    lower = answer.lower()
-    if any(p in lower for p in banned_phrases):
+    if any(p in answer.lower() for p in banned_phrases):
         return "I don't know"
 
-    # Trim to first 2 lines max
-    answer_lines = answer.splitlines()
-    answer = " ".join(answer_lines[:2]).strip()
+    # ✅ Final safety trim (2 lines max)
+    answer = " ".join(answer.splitlines()[:2]).strip()
 
     if len(answer) < 5:
         return "I don't know"
@@ -445,3 +454,7 @@ if __name__ == "__main__":
         answer = generate_answer(question, retrieved_chunks)
         print("\nAnswer:")
         print(answer + "\n")
+
+def is_definition_question(question: str) -> bool:
+    q = question.lower().strip()
+    return q.startswith("what is") or q.startswith("define")
