@@ -1,0 +1,12 @@
+streamlit
+pdfplumber
+python-docx
+Pillow
+pytesseract
+openai-whisper
+sentence-transformers
+faiss-cpu
+numpy
+transformers
+torch
+accelerate

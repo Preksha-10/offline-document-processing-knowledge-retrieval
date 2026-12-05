@@ -8,12 +8,13 @@ import backend
 st.set_page_config(page_title="RAG Workspace", layout="wide")
 
 # --- INITIALIZATION ---
-@st.cache_resource
 def load_models():
     with st.spinner("Loading AI Models..."):
         backend.initialize_models()
         return True
 load_models()
+st.write("Embedding model loaded:", backend.rag_system.embed_model is not None)
+st.write("LLM model loaded:", backend.rag_system.llm_model is not None)
 
 # Initialize Session State
 if "sessions" not in st.session_state:
@@ -113,10 +114,13 @@ if prompt := st.chat_input("Ask a question..."):
                 retrieved = []
             
             st.markdown(answer)
+            
             if retrieved:
-                with st.expander("Sources"):
-                    for src in retrieved:
+                with st.expander("View Retrieved Text"):
+                    for i, src in enumerate(retrieved, start=1):
+                        st.markdown(f"**Source {i}**")
                         st.caption(src['metadata']['source_path'])
+                        st.text(src['text'])
 
     messages.append({"role": "assistant", "content": answer, "sources": retrieved})
     save_history(active_id, messages)
